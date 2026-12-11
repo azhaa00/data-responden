@@ -1,5 +1,6 @@
 import math
 import re
+from secrets import token_hex
 import sys
 import uuid
 from datetime import datetime, timezone
@@ -51,6 +52,7 @@ RESPONSE_HEADERS = [
     "weight_sold",
     "weight_rating",
 ]
+RESPONDENT_HEADERS = ["respondent_id", "respondent_name", "registered_at_utc"]
 
 
 @st.cache_data(show_spinner="Memuat database produk...")
@@ -183,8 +185,33 @@ def has_google_sheets_secrets():
         return False
 
 
+def _get_or_create_worksheet(spreadsheet, title, headers, rows):
+    import gspread
+
+    try:
+        worksheet = spreadsheet.worksheet(title)
+    except gspread.WorksheetNotFound:
+        worksheet = spreadsheet.add_worksheet(
+            title=title,
+            rows=str(rows),
+            cols=str(len(headers)),
+        )
+
+    current_headers = worksheet.row_values(1)
+    if not current_headers:
+        worksheet.append_row(headers, value_input_option="RAW")
+    elif current_headers != headers:
+        raise RuntimeError(
+            f"Header tab {title!r} tidak sesuai. Buat tab kosong bernama {title!r} "
+            "atau samakan kolomnya dengan README_DEPLOY.md."
+        )
+    elif worksheet.row_count < rows:
+        worksheet.add_rows(rows - worksheet.row_count)
+    return worksheet
+
+
 @st.cache_resource(show_spinner=False)
-def get_response_worksheet():
+def get_survey_worksheets():
     import gspread
     from google.oauth2.service_account import Credentials
 
@@ -195,29 +222,19 @@ def get_response_worksheet():
     )
     client = gspread.authorize(credentials)
     spreadsheet_id = st.secrets["google_sheets"]["spreadsheet_id"]
-    worksheet_name = st.secrets["google_sheets"].get(
-        "worksheet_name", "Responses"
-    )
     spreadsheet = client.open_by_key(spreadsheet_id)
-
-    try:
-        worksheet = spreadsheet.worksheet(worksheet_name)
-    except gspread.WorksheetNotFound:
-        worksheet = spreadsheet.add_worksheet(
-            title=worksheet_name,
-            rows="2000",
-            cols=str(len(RESPONSE_HEADERS)),
-        )
-
-    current_headers = worksheet.row_values(1)
-    if not current_headers:
-        worksheet.append_row(RESPONSE_HEADERS, value_input_option="RAW")
-    elif current_headers != RESPONSE_HEADERS:
-        raise RuntimeError(
-            f"Header tab {worksheet_name!r} tidak sesuai. Buat tab kosong bernama "
-            f"{worksheet_name!r} atau samakan kolomnya dengan README_DEPLOY.md."
-        )
-    return worksheet
+    google_sheets_config = st.secrets["google_sheets"]
+    responses_name = google_sheets_config.get("worksheet_name", "Responses")
+    respondents_name = google_sheets_config.get(
+        "respondents_worksheet_name", "Respondents"
+    )
+    responses = _get_or_create_worksheet(
+        spreadsheet, responses_name, RESPONSE_HEADERS, rows=100_000
+    )
+    respondents = _get_or_create_worksheet(
+        spreadsheet, respondents_name, RESPONDENT_HEADERS, rows=10_000
+    )
+    return responses, respondents
 
 
 def count_completed_sessions(worksheet, respondent_id):
@@ -229,6 +246,28 @@ def count_completed_sessions(worksheet, respondent_id):
         and str(row.get("session_id", "")).strip()
     }
     return len(session_ids)
+
+
+def create_respondent_id(worksheet):
+    existing_ids = set(worksheet.col_values(1)[1:])
+    for _ in range(20):
+        respondent_id = f"R-{token_hex(3).upper()}"
+        if respondent_id not in existing_ids:
+            return respondent_id
+    raise RuntimeError("ID responden unik gagal dibuat; coba mulai kembali.")
+
+
+def register_respondent(worksheet, respondent_id, respondent_name):
+    existing_ids = set(worksheet.col_values(1)[1:])
+    if respondent_id not in existing_ids:
+        worksheet.append_row(
+            [
+                respondent_id,
+                respondent_name,
+                datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            ],
+            value_input_option="RAW",
+        )
 
 
 def format_rupiah(value):
@@ -307,8 +346,8 @@ def main():
     )
     st.title("Penilaian Relevansi Rekomendasi Produk")
     st.write(
-        "Masukkan query bebas yang ingin Anda cari, lalu beri nilai relevansi "
-        "pada setiap produk yang ditampilkan. Selesaikan lima sesi pencarian."
+        "Masukkan query produk yang ingin Anda cari, lalu beri nilai relevansi apakah produk yang ditampilkan relevan dengan apa yang anda butuhkan"
+        ".Seberapa relevan produk tersebut? Selesaikan lima sesi pencarian berikut."
     )
 
     with st.expander("Panduan skala penilaian", expanded=False):
@@ -326,7 +365,7 @@ def main():
         st.stop()
 
     try:
-        response_worksheet = get_response_worksheet()
+        response_worksheet, respondent_worksheet = get_survey_worksheets()
     except Exception as exc:
         st.error("Koneksi ke spreadsheet gagal. Administrator perlu memeriksa konfigurasi.")
         st.caption(str(exc))
@@ -334,6 +373,10 @@ def main():
 
     if "respondent_id" not in st.session_state:
         st.session_state.respondent_id = ""
+    if "respondent_name" not in st.session_state:
+        st.session_state.respondent_name = ""
+    if "respondent_registered" not in st.session_state:
+        st.session_state.respondent_registered = False
     if "completed_sessions" not in st.session_state:
         st.session_state.completed_sessions = 0
     if "pending_survey" not in st.session_state:
@@ -341,42 +384,52 @@ def main():
     if "survey_notice" not in st.session_state:
         st.session_state.survey_notice = ""
 
+    pending_state = st.session_state.pending_survey
+    active_session_id = (
+        pending_state.get("session_id") if pending_state is not None else None
+    )
+    for state_key in list(st.session_state.keys()):
+        if state_key.startswith("likert_") and (
+            active_session_id is None or active_session_id not in state_key
+        ):
+            del st.session_state[state_key]
+
     if st.session_state.survey_notice:
         st.success(st.session_state.survey_notice)
         st.session_state.survey_notice = ""
 
     if not st.session_state.respondent_id:
-        with st.form("respondent_code_form"):
-            code = st.text_input(
-                "Kode responden",
-                placeholder="Contoh: R01",
-                help="Gunakan kode anonim yang diberikan oleh peneliti; jangan masukkan nama atau email.",
+        with st.form("respondent_name_form"):
+            name = st.text_input(
+                "Nama responden",
+                placeholder="Masukkan nama Anda",
+                help="Nama disimpan pada spreadsheet untuk mengidentifikasi partisipasi Anda.",
             )
             start_survey = st.form_submit_button("Mulai penilaian", type="primary")
 
         if start_survey:
-            respondent_id = code.strip().upper()
-            if not re.fullmatch(r"R(?:0[1-9]|[12][0-9]|30)", respondent_id):
-                st.error("Masukkan kode responden yang diberikan peneliti, misalnya R01.")
+            respondent_name = name.strip()
+            if not respondent_name:
+                st.error("Masukkan nama responden terlebih dahulu.")
             else:
                 try:
-                    completed = count_completed_sessions(response_worksheet, respondent_id)
+                    respondent_id = create_respondent_id(respondent_worksheet)
                 except Exception as exc:
-                    st.error("Tidak dapat memeriksa progres responden pada spreadsheet.")
+                    st.error("Tidak dapat membuat ID responden. Periksa koneksi spreadsheet.")
                     st.caption(str(exc))
                 else:
-                    if completed >= MAX_SESSIONS_PER_RESPONDENT:
-                        st.error("Kode responden ini sudah menyelesaikan lima sesi pencarian.")
-                    else:
-                        st.session_state.respondent_id = respondent_id
-                        st.session_state.completed_sessions = completed
-                        st.rerun()
+                    st.session_state.respondent_id = respondent_id
+                    st.session_state.respondent_name = respondent_name
+                    st.session_state.respondent_registered = False
+                    st.session_state.completed_sessions = 0
+                    st.rerun()
         st.stop()
 
     respondent_id = st.session_state.respondent_id
+    respondent_name = st.session_state.respondent_name
     completed = int(st.session_state.completed_sessions)
     st.caption(
-        f"Kode responden: {respondent_id} | Sesi selesai: "
+        f"Responden: {respondent_name} | Sesi selesai: "
         f"{completed}/{MAX_SESSIONS_PER_RESPONDENT}"
     )
     st.progress(min(completed / MAX_SESSIONS_PER_RESPONDENT, 1.0))
@@ -448,6 +501,10 @@ def main():
             "Nilai seberapa sesuai setiap produk dengan query. Produk ditampilkan tanpa "
             "nomor peringkat dan tanpa skor algoritma."
         )
+        st.caption(
+            "Jika query salah atau ingin menggantinya, batalkan sesi ini sebelum mengirim penilaian. "
+            "Query yang dibatalkan tidak dihitung."
+        )
 
         rating_keys = {}
         with st.form(f"rating_form_{pending['session_id']}"):
@@ -472,6 +529,13 @@ def main():
                     pending, ratings_by_product
                 )
                 try:
+                    if not st.session_state.respondent_registered:
+                        register_respondent(
+                            respondent_worksheet,
+                            respondent_id,
+                            respondent_name,
+                        )
+                        st.session_state.respondent_registered = True
                     response_worksheet.append_rows(
                         rows,
                         value_input_option="RAW",
@@ -490,6 +554,17 @@ def main():
                         "Anda dapat melanjutkan ke query berikutnya."
                     )
                     st.rerun()
+
+        if st.button(
+            "Batalkan / ganti query",
+            key=f"cancel_query_{pending['session_id']}",
+            type="secondary",
+        ):
+            st.session_state.pending_survey = None
+            st.session_state.survey_notice = (
+                "Query dibatalkan dan tidak dihitung. Silakan masukkan query pengganti."
+            )
+            st.rerun()
 
 
 if __name__ == "__main__":
